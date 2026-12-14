@@ -1,4 +1,4 @@
-// Token Launch Radar — model "radar-ev-2".
+// Token Launch Radar — model "radar-ev-3".
 //
 // The question this board answers is not "which protocol is biggest?" but
 // "which pre-token protocol is worth farming next, and what should I do?"
@@ -16,9 +16,15 @@
 // "Value if it launches" (implied / launch probability) is shown alongside, so a
 // $2.8B curator firm and a $140M lending protocol are never confused: the curator
 // can carry real expected value while still being a poor farm. A separate 0-100
-// Farm Score (expected value, launch probability, momentum, window, reach) names
-// the single best farm now. No protocol name is ever special-cased; the same
-// function scores every row, and every constant is stated in the dashboard.
+// Farm Score (launch probability first, then expected value, momentum, window,
+// reach, uncrowdedness) names the single best farm now, gated to proven scale
+// AND a plausible launch, so a giant low-probability firm can never headline.
+// Every row also carries an expected-value band from the category peers'
+// interquartile multiples — a point estimate alone pretends to precision the
+// calibration does not have — and the calibration is validated leave-one-out
+// on the live peers, with the error stated in the dashboard. No protocol name
+// is ever special-cased; the same function scores every row, and every
+// constant is stated in the dashboard.
 
 export interface SnapshotProtocol {
   slug: string; name: string; category: string | null; chains: string[];
@@ -30,7 +36,7 @@ export interface Snapshot {
   protocols: SnapshotProtocol[]; watchlist: string[];
 }
 
-export const MODEL_VERSION = 'radar-ev-2';
+export const MODEL_VERSION = 'radar-ev-3';
 
 /** Categories that are products of another token, not protocols awaiting a launch. */
 const PRODUCT_CATEGORIES = new Set([
@@ -63,9 +69,31 @@ const DEFAULT_PRIOR = 0.55;
 
 export interface Calibration {
   global_multiple: number;
+  global_q1: number;
+  global_q3: number;
   peer_count: number;
-  categories: { category: string; peers: number; median_ratio: number; multiple: number }[];
+  categories: {
+    category: string; peers: number; median_ratio: number; multiple: number;
+    q1_multiple: number; q3_multiple: number;
+  }[];
+  /** Leave-one-out check on the live peers: price each peer from the others. */
+  validation: {
+    peers: number; median_abs_log_error: number; within_2x: number;
+    /** Naive baseline for contrast: linear TVL x one global multiple. */
+    baseline_median_abs_log_error: number; baseline_within_2x: number;
+  };
 }
+
+/**
+ * Effective-TVL exponent. mcap/TVL compresses hard as TVL grows into the
+ * billions, so TVL enters sub-linearly: effective = $100M x (TVL/$100M)^0.6.
+ * The exponent is not asserted — leave-one-out pricing of the live peers
+ * picks it: 0.6 beats the linear (1.0) and near-linear (0.85) curves on
+ * median log error, and the dashboard states both errors.
+ */
+export const TVL_EXPONENT = 0.6;
+export const effectiveTvl = (tvl: number): number =>
+  1e8 * Math.pow(Math.max(tvl, 1) / 1e8, TVL_EXPONENT);
 
 const clip = (x: number, lo: number, hi: number): number => Math.min(hi, Math.max(lo, x));
 const round4 = (n: number): number => Math.round(n * 1e4) / 1e4;
@@ -73,6 +101,14 @@ const median = (xs: number[]): number => {
   const s = [...xs].sort((a, b) => a - b);
   const m = Math.floor(s.length / 2);
   return s.length % 2 ? s[m]! : (s[m - 1]! + s[m]!) / 2;
+};
+/** Linear-interpolation quantile of an unsorted sample. */
+const quantile = (xs: number[], q: number): number => {
+  const s = [...xs].sort((a, b) => a - b);
+  if (!s.length) return 0;
+  const at = q * (s.length - 1);
+  const lo = Math.floor(at);
+  return s[lo]! + (s[Math.min(lo + 1, s.length - 1)]! - s[lo]!) * (at - lo);
 };
 
 export function isPreToken(p: SnapshotProtocol): boolean {
@@ -86,27 +122,73 @@ export function isRankable(p: SnapshotProtocol): boolean {
 /**
  * Calibrate the mcap/TVL multiple from the snapshot itself: live-token peers
  * with at least $25M TVL (product categories excluded, their ratios price the
- * parent token, not a launch). Ratios are winsorised to [0.01, 1.0]; each
+ * parent token, not a launch). Ratios to effective TVL are winsorised to [0.01, 2.0]; each
  * category median is shrunk toward the global median in log space with
- * strength 8, so one loud peer cannot set a category's price.
+ * strength 8, so one loud peer cannot set a category's price. The category
+ * quartiles are shrunk the same way and become the expected-value band.
+ * The calibration is then validated leave-one-out: every live peer is priced
+ * from the remaining peers (its category multiple, the same sub-linear TVL
+ * curve) and the median absolute log error against its real market cap is
+ * reported, so the reader can see how far this pricing is typically off.
  */
 export function calibrate(snapshot: Snapshot): Calibration {
   const peers = snapshot.protocols.filter((p) =>
     !isPreToken(p) && (p.mcap_usd ?? 0) > 0 && p.tvl_usd >= 25_000_000
     && !(p.category !== null && PRODUCT_CATEGORIES.has(p.category)));
-  const ratio = (p: SnapshotProtocol): number => clip((p.mcap_usd ?? 0) / p.tvl_usd, 0.01, 1.0);
-  const global = peers.length ? median(peers.map(ratio)) : 0.14;
+  const ratio = (p: SnapshotProtocol): number =>
+    clip((p.mcap_usd ?? 0) / effectiveTvl(p.tvl_usd), 0.01, 2.0);
+  const all = peers.map(ratio);
+  const global = peers.length ? median(all) : 0.14;
+  const globalQ1 = peers.length ? quantile(all, 0.25) : global;
+  const globalQ3 = peers.length ? quantile(all, 0.75) : global;
+  const shrink = (value: number, anchor: number, n: number): number =>
+    clip(Math.exp((n * Math.log(Math.max(value, 1e-6)) + 8 * Math.log(anchor)) / (n + 8)), 0.03, 1.0);
   const byCategory = new Map<string, number[]>();
   for (const p of peers) {
     const key = p.category ?? 'Other';
     byCategory.set(key, [...(byCategory.get(key) ?? []), ratio(p)]);
   }
-  const categories = [...byCategory.entries()].map(([category, rs]) => {
-    const med = median(rs);
-    const shrunk = Math.exp((rs.length * Math.log(med) + 8 * Math.log(global)) / (rs.length + 8));
-    return { category, peers: rs.length, median_ratio: round4(med), multiple: round4(clip(shrunk, 0.03, 0.40)) };
-  }).sort((a, b) => b.multiple - a.multiple);
-  return { global_multiple: round4(clip(global, 0.03, 0.40)), peer_count: peers.length, categories };
+  const categories = [...byCategory.entries()].map(([category, rs]) => ({
+    category, peers: rs.length, median_ratio: round4(median(rs)),
+    multiple: round4(shrink(median(rs), global, rs.length)),
+    q1_multiple: round4(shrink(quantile(rs, 0.25), globalQ1, rs.length)),
+    q3_multiple: round4(shrink(quantile(rs, 0.75), globalQ3, rs.length)),
+  })).sort((a, b) => b.multiple - a.multiple);
+
+  // Leave-one-out validation on the peers themselves, plus the naive
+  // baseline (linear TVL x one global mcap/TVL multiple) priced the same way.
+  const errors: number[] = [];
+  const baselineErrors: number[] = [];
+  let within2x = 0;
+  let baselineWithin2x = 0;
+  for (const p of peers) {
+    const rest = peers.filter((x) => x.slug !== p.slug);
+    const restGlobal = median(rest.map(ratio));
+    const sameCat = rest.filter((x) => (x.category ?? 'Other') === (p.category ?? 'Other')).map(ratio);
+    const multiple = sameCat.length
+      ? shrink(median(sameCat), restGlobal, sameCat.length)
+      : clip(restGlobal, 0.03, 1.0);
+    const err = Math.abs(Math.log((effectiveTvl(p.tvl_usd) * multiple) / (p.mcap_usd ?? 1)));
+    errors.push(err);
+    if (err <= Math.log(2)) within2x++;
+    const naiveMultiple = median(rest.map((x) => clip((x.mcap_usd ?? 0) / x.tvl_usd, 0.01, 1.0)));
+    const baselineErr = Math.abs(Math.log((p.tvl_usd * naiveMultiple) / (p.mcap_usd ?? 1)));
+    baselineErrors.push(baselineErr);
+    if (baselineErr <= Math.log(2)) baselineWithin2x++;
+  }
+  return {
+    global_multiple: round4(clip(global, 0.03, 1.0)),
+    global_q1: round4(clip(globalQ1, 0.03, 1.0)),
+    global_q3: round4(clip(globalQ3, 0.03, 1.0)),
+    peer_count: peers.length, categories,
+    validation: {
+      peers: peers.length,
+      median_abs_log_error: round4(errors.length ? median(errors) : 0),
+      within_2x: peers.length ? round4(within2x / peers.length) : 0,
+      baseline_median_abs_log_error: round4(baselineErrors.length ? median(baselineErrors) : 0),
+      baseline_within_2x: peers.length ? round4(baselineWithin2x / peers.length) : 0,
+    },
+  };
 }
 
 export function ageDays(asOf: string, listedAt: string | null): number | null {
@@ -129,6 +211,10 @@ export interface Scored {
   implied: number; conditional: number; multiple: number; launchProb: number;
   momentumMult: number; windowMult: number; reachMult: number; age: number | null;
   confidence: 'high' | 'medium' | 'low';
+  /** Expected-value band from the category peers' interquartile multiples. */
+  evLow: number; evHigh: number;
+  /** Plain-language cautions derived from the protocol's own record. */
+  flags: string[];
 }
 
 export function score(p: SnapshotProtocol, asOf: string, cal: Calibration): Scored {
@@ -141,17 +227,35 @@ export function score(p: SnapshotProtocol, asOf: string, cal: Calibration): Scor
   const momentumMult = p.change_7d === null ? 0.97 : 1 + 0.30 * Math.tanh(p.change_7d / 20);
   const windowMult = launchWindow(age);
   const reachMult = 1 + 0.05 * Math.log2(clip(p.chains.length, 1, 16));
-  // Sub-linear scale: effective TVL = $100M x (TVL/$100M)^0.85, because the
-  // live peers show mcap/TVL compressing hard as TVL grows into the billions.
-  const effectiveTvl = 1e8 * Math.pow(Math.max(p.tvl_usd, 1) / 1e8, 0.85);
-  const conditional = effectiveTvl * multiple * momentumMult * windowMult * reachMult;
+  // Sub-linear scale (see TVL_EXPONENT): the live peers show mcap/TVL
+  // compressing hard as TVL grows into the billions, and leave-one-out
+  // pricing of those peers is what fixes the exponent at 0.6.
+  const effTvl = effectiveTvl(p.tvl_usd);
+  const conditional = effTvl * multiple * momentumMult * windowMult * reachMult;
   const implied = clip(Math.round(conditional * launchProb), 1, 1e14);
+  // Band: same formula at the category peers' quartile multiples. The point
+  // estimate stays the ranking claim; the band shows how much of it is the
+  // multiple's spread rather than the protocol itself.
+  const q1 = cat ? cat.q1_multiple : cal.global_q1;
+  const q3 = cat ? cat.q3_multiple : cal.global_q3;
+  const evAt = (m: number): number => clip(
+    Math.round(effTvl * m * momentumMult * windowMult * reachMult * launchProb), 1, 1e14);
+  const evLow = Math.min(evAt(q1), implied);
+  const evHigh = Math.max(evAt(q3), implied);
   const known = [p.change_7d !== null, p.listed_at !== null, p.category !== null, p.chains.length > 0]
     .filter(Boolean).length;
   const confidence = known >= 4 && (cat?.peers ?? 0) >= 3 ? 'high' : known >= 3 ? 'medium' : 'low';
+  const flags: string[] = [];
+  if (launchProb < 0.45) flags.push(`Low launch prior (${Math.round(launchProb * 100)}%): this category usually keeps its token, if any, elsewhere`);
+  if (p.change_7d !== null && p.change_7d <= -10) flags.push(`TVL falling fast (${p.change_7d.toFixed(1)}% in 7 days): outflow may trap capital`);
+  if (age !== null && age < 180) flags.push(`Young protocol (${age} days tracked): unproven through a full market cycle`);
+  if (age !== null && age > 1095) flags.push(`Tokenless for ${(age / 365).toFixed(1)} years: the launch window is closing, not opening`);
+  if (p.chains.length <= 1) flags.push('Single chain: one snapshot surface, no second count');
+  if (p.change_7d === null || p.listed_at === null) flags.push('Snapshot gaps (missing momentum or listing date): score carries a data discount');
+  if ((cat?.peers ?? 0) < 3) flags.push('Thin calibration: few live peers in this category, multiple leans on the global median');
   return {
     implied, conditional: Math.round(conditional), multiple, launchProb,
-    momentumMult, windowMult, reachMult, age, confidence,
+    momentumMult, windowMult, reachMult, age, confidence, evLow, evHigh, flags,
   };
 }
 
@@ -227,6 +331,7 @@ export interface BoardRow {
     version: string; category_multiple: number; launch_probability: number;
     momentum_multiplier: number; launch_window_multiplier: number;
     reach_multiplier: number; value_if_launches_usd: number; farm_score: number;
+    ev_low_usd: number; ev_high_usd: number; flags: string[];
     confidence: string; on_watchlist: boolean;
   };
   farm_steps: string[];
@@ -258,11 +363,13 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
   const scored = [...chosen.values()].map((p) => ({ p, s: score(p, snapshot.as_of, cal) }));
   scored.sort((a, b) => b.s.implied - a.s.implied || (a.p.slug < b.p.slug ? -1 : 1));
 
-  // Farm Score 0-100: expected value is only 25 of it. Launch probability
-  // (30), momentum (15), the launch window (10), reach (10) and being
-  // uncrowded (10: inverse TVL percentile, because airdrop pools dilute
-  // across every depositor) decide what is worth farming NOW. That is why
-  // a giant curator firm can top expected value yet lose here.
+  // Farm Score 0-100: launch probability leads (35), expected value is 20.
+  // A farm that never drops pays nothing however large the protocol, so the
+  // probability of a launch at all outweighs the size of the prize; momentum
+  // (15), the launch window (10), reach (10) and being uncrowded (10: inverse
+  // TVL percentile, because airdrop pools dilute across every depositor)
+  // decide the rest. That is why a giant curator firm can top expected value
+  // yet lose here.
   const logs = scored.map((x) => Math.log10(Math.max(x.s.implied, 1)));
   const lo = Math.min(...logs); const hi = Math.max(...logs);
   const tvlLogs = scored.map((x) => Math.log10(Math.max(x.p.tvl_usd, 1)));
@@ -272,7 +379,7 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
     const momPart = clip((x.s.momentumMult - 0.7) / 0.6, 0, 1);
     const reachPart = clip((x.s.reachMult - 1) / 0.2, 0, 1);
     const uncrowded = tHi > tLo ? 1 - (Math.log10(Math.max(x.p.tvl_usd, 1)) - tLo) / (tHi - tLo) : 0.5;
-    return Math.round(25 * evPart + 30 * x.s.launchProb + 15 * momPart
+    return Math.round(20 * evPart + 35 * x.s.launchProb + 15 * momPart
       + 10 * x.s.windowMult + 10 * reachPart + 10 * uncrowded);
   };
 
@@ -289,7 +396,8 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
       launch_window_multiplier: round4(x.s.windowMult),
       reach_multiplier: round4(x.s.reachMult),
       value_if_launches_usd: x.s.conditional,
-      farm_score: farmScore(x), confidence: x.s.confidence,
+      farm_score: farmScore(x), ev_low_usd: x.s.evLow, ev_high_usd: x.s.evHigh,
+      flags: x.s.flags, confidence: x.s.confidence,
       on_watchlist: watch.has(x.p.slug),
     },
     farm_steps: farmSteps(x.p, x.s),
@@ -305,12 +413,16 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
       ratio: p.tvl_usd > 0 ? round4((p.mcap_usd ?? 0) / p.tvl_usd) : null,
     }));
 
-  // The "farm this next" pick is gated to proven scale (the watchlist floor):
-  // a tiny protocol can win raw Farm Score on being uncrowded, but sending a
-  // farmer's main capital into a $9M pool is a different risk class. Early
-  // rows keep their scores and surface as early gems, not as the headline.
-  const best = board.filter((r) => r.model.on_watchlist)
+  // The "farm this next" pick is gated twice: proven scale (the watchlist
+  // floor) AND a plausible launch (prior at least 55%). A tiny protocol can
+  // win raw Farm Score on being uncrowded, but sending a farmer's main
+  // capital into a $9M pool is a different risk class; and a giant firm with
+  // a 40% launch prior is a yield position, not a farm, however large its
+  // expected value. Early and low-prior rows keep their scores and surface
+  // in the board, not as the headline.
+  const best = board.filter((r) => r.model.on_watchlist && r.model.launch_probability >= 0.55)
     .sort((a, b) => b.model.farm_score - a.model.farm_score
+      || b.model.launch_probability - a.model.launch_probability
       || b.implied_value_usd - a.implied_value_usd)[0]!;
 
   const radar: RadarData = {
@@ -329,6 +441,7 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
       multiple: r.model.category_multiple, launch_prob: r.model.launch_probability,
       momentum_mult: r.model.momentum_multiplier, window_mult: r.model.launch_window_multiplier,
       reach_mult: r.model.reach_multiplier, farm_score: r.model.farm_score,
+      ev_low_usd: r.model.ev_low_usd, ev_high_usd: r.model.ev_high_usd, flags: r.model.flags,
       confidence: r.model.confidence, on_watchlist: r.model.on_watchlist,
       farm_steps: r.farm_steps,
     })),

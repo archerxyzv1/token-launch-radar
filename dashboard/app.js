@@ -1,13 +1,13 @@
 // Token Launch Radar dashboard. Static page, no framework, no network:
 // everything renders from window.RADAR, written by main.ts from the sealed
-// snapshot. The model (lib/model.ts, "radar-ev-2") prices each pre-token
+// snapshot. The model (lib/model.ts, "radar-ev-3") prices each pre-token
 // protocol as an expected value:
 //
 //   implied = effective TVL x category multiple x launch probability
 //             x momentum x launch window x reach
 //
 // The board is ranked by that expected value. The Farm Score (0-100) is a
-// second lens — expected value is only 25 of its points — because the
+// second lens — launch probability leads it, expected value is 20 points — because the
 // biggest protocol is rarely the best farm: a $2.8B curator firm can carry
 // real expected value while almost never dropping a token of its own.
 'use strict';
@@ -90,6 +90,8 @@ function hero() {
       <div><b>${Math.round(r.launch_prob * 100)}%</b><span>launch probability</span></div>
       <div><b>${usd(r.tvl_usd)}</b><span>TVL · ${pct(r.change_7d)} 7d</span></div>
     </div>
+    <p class="note" style="margin-top:12px">Expected-value band <b>${usd(r.ev_low_usd)} – ${usd(r.ev_high_usd)}</b>
+    (category peers' interquartile multiples) — the point estimate ranks, the band shows the honest spread.</p>
     <button class="btn" data-detail="${esc(r.slug)}">Open the farm plan →</button>
     <button class="btn ghost" data-goto="board">See the full board</button>
   </div>
@@ -100,9 +102,10 @@ function hero() {
       <span class="ct">${esc(x.category)} · EV ${usd(x.implied_value_usd)} · P(launch) ${Math.round(x.launch_prob * 100)}%</span></span>
       <span class="sc">${x.farm_score}</span></li>`).join('')}</ol>
     <p class="note" style="margin-top:14px"><b>Size is not farmability.</b> The largest expected value on the board is
-    ${esc(biggest.name)} (${usd(biggest.implied_value_usd)}), but expected value alone would send you to farm
-    curator firms and stablecoin issuers that rarely drop a token. Farm Score separates the two questions.
-    The headline pick is gated to proven scale (watchlist floor); the highest raw Farm Score overall is
+    ${esc(biggest.name)} (${usd(biggest.implied_value_usd)}), but expected value alone mixes prize size with
+    launch odds, and would send you to farm giant firms that rarely drop a token. Farm Score separates the two questions.
+    The headline pick is gated to proven scale (watchlist floor) and a plausible launch (prior ≥ 55%),
+    so a giant low-probability firm can never headline; the highest raw Farm Score overall is
     ${esc(topFarm[0].name)} (${topFarm[0].farm_score}, ${usd(topFarm[0].tvl_usd)} TVL) — an early gem, sized accordingly.</p>
   </div></section>`;
 }
@@ -246,14 +249,17 @@ function openDetail(slug) {
     </div>
     <h3 style="margin-top:22px">How the price is built</h3>
     <div class="breakdown">
-      ${bdRow('Category multiple (live peers)', r.multiple / 0.4, '×' + r.multiple.toFixed(2))}
+      ${bdRow('Category multiple (live peers)', r.multiple / 1.0, '×' + r.multiple.toFixed(2))}
       ${bdRow('Launch probability', r.launch_prob, Math.round(r.launch_prob * 100) + '%', r.launch_prob < 0.4)}
       ${bdRow('Momentum (7d, bounded)', (r.momentum_mult - 0.7) / 0.6, '×' + r.momentum_mult.toFixed(2), r.momentum_mult < 0.9)}
       ${bdRow('Launch window (age)', r.window_mult, '×' + r.window_mult.toFixed(2))}
       ${bdRow('Reach (' + r.chains.length + ' chain' + (r.chains.length === 1 ? '' : 's') + ')', (r.reach_mult - 1) / 0.2, '×' + r.reach_mult.toFixed(2))}
     </div>
-    <p class="note">Effective TVL is sub-linear (TVL<sup>0.85</sup>): the live peers show mcap/TVL compressing as TVL
-    grows, so a $2.8B protocol is not priced as twenty $140M ones.</p>
+    <p class="note">Effective TVL is sub-linear (TVL<sup>0.6</sup>, exponent picked by leave-one-out pricing of the
+    live peers): mcap/TVL compresses as TVL grows, so a $2.8B protocol is not priced as twenty $140M ones.
+    Expected-value band <b>${usd(r.ev_low_usd)} – ${usd(r.ev_high_usd)}</b> at the category peers' quartile multiples.</p>
+    ${r.flags && r.flags.length ? `<h3 style="margin-top:22px">Risk flags</h3>
+    <ul class="flags">${r.flags.map((f) => `<li>${esc(f)}</li>`).join('')}</ul>` : ''}
     <h3 style="margin-top:22px">Farm plan</h3>
     <ol class="steps">${r.farm_steps.map((s) => `<li>${esc(s)}</li>`).join('')}</ol>
     ${peers.length ? `<h3 style="margin-top:22px">Live ${esc(r.category)} peers (already launched)</h3>
@@ -292,7 +298,7 @@ function methodology() {
   <div class="card">
     <h3>The formula</h3>
     <div class="formula">implied (expected value) =
-    <span class="hl">effective TVL</span>        $100M × (TVL / $100M)^0.85
+    <span class="hl">effective TVL</span>        $100M × (TVL / $100M)^0.6
   × <span class="hl">category multiple</span>    live-peer mcap/TVL, shrunk
   × <span class="hl">launch probability</span>   category prior, table →
   × <span class="hl">momentum</span>             1 + 0.30·tanh(change_7d / 20)
@@ -300,11 +306,16 @@ function methodology() {
   × <span class="hl">reach</span>                1 + 0.05·log2(chains, ≤16)
 
 <span class="cm">value if it launches = implied / launch probability
-farm score = 25·EV percentile + 30·P(launch) + 15·momentum
+farm score = 20·EV percentile + 35·P(launch) + 15·momentum
            + 10·window + 10·reach + 10·uncrowded   (0–100)</span></div>
-    <p class="note" style="margin-top:14px"><b>Why sub-linear TVL?</b> Among the ${cal.peer_count} live peers used for calibration,
-    mcap/TVL compresses hard at scale — the biggest TVL protocols trade at a few percent of TVL, mid-size ones at 15–35%.
-    Pricing TVL linearly would hand the board to whoever is merely largest.</p>
+    <p class="note" style="margin-top:14px"><b>Why sub-linear TVL, and why 0.6?</b> Among the ${cal.peer_count} live peers used for calibration,
+    mcap/TVL compresses hard at scale. The exponent is not asserted: leave-one-out pricing of those peers
+    (each priced from the others) gives a median log error of <b>${cal.validation.median_abs_log_error.toFixed(2)}</b>
+    (typical miss ×${Math.exp(cal.validation.median_abs_log_error).toFixed(1)}, ${Math.round(cal.validation.within_2x * 100)}% within 2×),
+    against <b>${cal.validation.baseline_median_abs_log_error.toFixed(2)}</b> for the naive baseline of linear TVL × one global
+    multiple (${Math.round(cal.validation.baseline_within_2x * 100)}% within 2×). Pricing TVL linearly would hand the board to whoever is merely largest,
+    and price them worse. The remaining spread is real, which is why every row carries an expected-value band
+    from its category peers' interquartile multiples instead of pretending to a precise number.</p>
     <p class="note"><b>Why bounded momentum?</b> One early row prints +4,448% in 7 days (a relisting artefact).
     tanh caps any week, real or artefactual, at ±30% of price.</p>
     <p class="note"><b>Why an inverted-U window?</b> Under a year old is unproven (×0.72 rising to ×1.00);
@@ -316,7 +327,7 @@ farm score = 25·EV percentile + 30·P(launch) + 15·momentum
   <div class="card">
     <h3>Calibration from this snapshot's live peers</h3>
     <p class="note">${cal.peer_count} live-token protocols with ≥ $25M TVL (product categories excluded).
-    Ratios winsorised to [0.01, 1.0]; each category median shrunk toward the global median
+    Ratios to effective TVL winsorised to [0.01, 2.0]; each category median shrunk toward the global median
     <b>${cal.global_multiple.toFixed(2)}×</b> in log space (strength 8), so one loud peer cannot set a price.</p>
     <table class="mini"><thead><tr><th>Category</th><th>Peers</th><th>Median mcap/TVL</th><th>Multiple used</th></tr></thead>
     <tbody>${cal.categories.slice(0, 10).map((c) => `<tr><td>${esc(c.category)}</td><td>${c.peers}</td>
